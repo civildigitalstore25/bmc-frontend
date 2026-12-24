@@ -1,0 +1,67 @@
+# Builds the site and publishes it as release "vps-latest".
+# The Hostinger VPS checks that release every 2 minutes and installs new builds
+# (see /usr/local/bin/pull-static-sites on the server). No secrets needed.
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+env:
+  DOMAIN: bmc.org.in
+  BUILD_DIR: out
+  VPS_IP: 147.93.106.59
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Package
+        run: |
+          test -f "$BUILD_DIR/index.html" || { echo "$BUILD_DIR/index.html missing"; exit 1; }
+          echo "$GITHUB_SHA" > "$BUILD_DIR/deploy-version.txt"
+          tar -czf site.tgz -C "$BUILD_DIR" .
+          sha256sum site.tgz | cut -d' ' -f1 > site.sha256
+          du -sh "$BUILD_DIR" site.tgz
+
+      - name: Publish build for the VPS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view vps-latest >/dev/null 2>&1 || \
+            gh release create vps-latest --prerelease --title "VPS build" \
+              --notes "Latest build, installed automatically by the Hostinger VPS. Do not delete."
+          # archive first, checksum last: the server only installs when both match
+          gh release upload vps-latest site.tgz --clobber
+          gh release upload vps-latest site.sha256 --clobber
+
+      - name: Wait for the VPS to install it
+        run: |
+          for i in $(seq 1 30); do
+            live=$(curl -skL --max-time 10 --resolve "$DOMAIN:80:$VPS_IP" --resolve "$DOMAIN:443:$VPS_IP" "http://$DOMAIN/deploy-version.txt" || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then echo "VPS is serving $GITHUB_SHA"; exit 0; fi
+            echo "waiting ($i/30)..."; sleep 10
+          done
+          echo "VPS did not pick up the build within 5 minutes - check /var/log/static-sites.log"; exit 1
